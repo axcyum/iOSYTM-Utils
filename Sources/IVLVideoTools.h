@@ -1,9 +1,8 @@
 // Video tools:
 //  - search YouTube videos and use the subtitles of the chosen video as this song's lyrics
-//  - watch the music video in YouTube's official embedded player (IFrame Player API)
-//
-// Clean policy: the official embed is used as is (its ads and controls are untouched), no media
-// streams are extracted or downloaded, and Picture in Picture / background playback stay disabled.
+//  - display YouTube Music's own native video player (YTPlayerViewController.view) in a sheet
+//    using the app's existing logged-in session and native Song/Video switch (no WebKit, no stream
+//    extraction, no ad-blocking, no Premium unlocking).
 
 #import <UIKit/UIKit.h>
 #import "IVLModels.h"

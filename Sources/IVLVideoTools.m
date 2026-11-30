@@ -1,13 +1,14 @@
-// Video tools: YouTube video search -> subtitles as lyrics, and the music video in YouTube's
-// official embedded player (see IVLVideoTools.h for the clean-policy notes).
+// Video tools: YouTube video search -> subtitles as lyrics, and native YouTube Music MV viewer
+// (borrows YouTube Music's own YTPlayerViewController.view — zero WebKit, uses existing Google login).
 
 #import "IVLVideoTools.h"
-#import <WebKit/WebKit.h>
 #import "IVLLyricsService.h"
 #import "IVLLyricsService+Private.h"
 #import "IVLPlaybackManager.h"
 #import "IVLRemoteControl.h"
+#import "IVLSettings.h"
 #import "IVLLocalization.h"
+#import "YTMHeaders.h"
 
 #pragma mark - Helpers
 
@@ -225,76 +226,122 @@ void IVLPresentMusicVideo(UIViewController *presenter) {
     [presenter presentViewController:IVLVTSheet([[IVLVideoViewerViewController alloc] initForCurrentTrack], YES) animated:YES completion:nil];
 }
 
-#pragma mark - Official embedded player
+#pragma mark - Native YouTube Music Song/Video Switch & Player View Borrowing
 
-/// The page origin doubles as the embed's HTTP Referer (YouTube requires embeds to identify the app).
-static NSString *IVLVTEmbedOrigin(void) {
-    NSString *bid = NSBundle.mainBundle.bundleIdentifier.lowercaseString ?: @"";
-    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789.-"] invertedSet];
-    bid = [[bid componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@""];
-    if (!bid.length) bid = @"com.google.ios.youtubemusic";
-    return [@"https://" stringByAppendingString:bid];
+static BOOL IVLTextMatchesMode(NSString *s, BOOL wantVideo) {
+    if (!s.length) return NO;
+    NSString *low = [s.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (wantVideo) {
+        return [low isEqualToString:@"video"] || [low isEqualToString:@"動画"] || [low isEqualToString:@"동영상"] ||
+               [low containsString:@"switch to video"] || [low containsString:@"動画に切り替え"] ||
+               [low isEqualToString:@"av_switch_video"] || [low containsString:@"video_button"];
+    }
+    return [low isEqualToString:@"song"] || [low isEqualToString:@"曲"] || [low isEqualToString:@"노래"] ||
+           [low containsString:@"switch to song"] || [low containsString:@"曲に切り替え"] ||
+           [low isEqualToString:@"av_switch_song"] || [low containsString:@"song_button"];
 }
 
-// YouTube IFrame Player API, used as documented. Placeholders: __VID__ __ORIGIN__ __MUTED__ __START__
-static NSString *const kIVLVTEmbedHTML =
-    @"<!doctype html><html><head><meta charset=\"utf-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no\">"
-    "<meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">"
-    "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}"
-    "#p{position:absolute;left:0;top:0;width:100%;height:100%}</style>"
-    "</head><body><div id=\"p\"></div><script>"
-    "var player=null,ready=false,muted=__MUTED__;"
-    "function post(m){try{window.webkit.messageHandlers.ivl.postMessage(m);}catch(e){}}"
-    "function onYouTubeIframeAPIReady(){player=new YT.Player('p',{width:'100%',height:'100%',videoId:'__VID__',"
-    "playerVars:{playsinline:1,autoplay:1,rel:0,start:__START__,origin:'__ORIGIN__'},"
-    "events:{onReady:function(e){ready=true;if(muted){e.target.mute();}else{e.target.unMute();}e.target.playVideo();"
-    "post({t:'ready',d:e.target.getDuration()});},"
-    "onStateChange:function(e){post({t:'state',s:e.data,d:player.getDuration()});},"
-    "onError:function(e){post({t:'error',c:e.data});}}});}"
-    "function ivlSetMuted(m){muted=m;if(!ready)return;if(m){player.mute();}else{player.unMute();}}"
-    "function ivlPlay(){if(ready)player.playVideo();}"
-    "function ivlPause(){if(ready)player.pauseVideo();}"
-    "function ivlStop(){if(ready)player.stopVideo();}"
-    "function ivlSync(t,playing){if(!ready)return;var s=player.getPlayerState();"
-    "if(playing){if(Math.abs(player.getCurrentTime()-t)>0.8)player.seekTo(t,true);if(s!==1&&s!==3)player.playVideo();}"
-    "else{if(s===1||s===3)player.pauseVideo();if(s!==-1&&s!==5&&Math.abs(player.getCurrentTime()-t)>0.8)player.seekTo(t,true);}}"
-    "</script><script src=\"https://www.youtube.com/iframe_api\"></script></body></html>";
+static BOOL IVLTryToggleAVInView(UIView *v, BOOL wantVideo, NSUInteger depth) {
+    if (!v || depth > 28) return NO;
+    NSString *clsName = NSStringFromClass([v class]);
+    // Never touch our own IVL* UI
+    if ([clsName hasPrefix:@"IVL"]) return NO;
 
-/// WKUserContentController retains its handlers: forward weakly to avoid a retain cycle.
-@interface IVLVTScriptProxy : NSObject <WKScriptMessageHandler>
-@property (nonatomic, weak) id<WKScriptMessageHandler> target;
-@end
+    if ([v isKindOfClass:[UISegmentedControl class]]) {
+        UISegmentedControl *seg = (UISegmentedControl *)v;
+        if (seg.numberOfSegments == 2 && seg.enabled && !seg.hidden) {
+            NSString *t0 = [seg titleForSegmentAtIndex:0] ?: @"";
+            NSString *t1 = [seg titleForSegmentAtIndex:1] ?: @"";
+            if ((IVLTextMatchesMode(t0, NO) && IVLTextMatchesMode(t1, YES)) ||
+                [clsName containsString:@"AVSwitch"] || [clsName containsString:@"AudioVideo"] || [clsName containsString:@"SongVideo"]) {
+                NSInteger target = wantVideo ? 1 : 0;
+                if (seg.selectedSegmentIndex != target) {
+                    seg.selectedSegmentIndex = target;
+                    [seg sendActionsForControlEvents:UIControlEventValueChanged];
+                }
+                return YES;
+            }
+        }
+    }
 
-@implementation IVLVTScriptProxy
-- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
-    [self.target userContentController:controller didReceiveScriptMessage:message];
+    if ([v isKindOfClass:[UIButton class]]) {
+        UIButton *btn = (UIButton *)v;
+        if (btn.enabled && !btn.hidden) {
+            NSString *title = btn.currentTitle ?: btn.titleLabel.text ?: @"";
+            NSString *acc = btn.accessibilityLabel ?: @"";
+            NSString *aid = btn.accessibilityIdentifier ?: @"";
+            if (IVLTextMatchesMode(title, wantVideo) || IVLTextMatchesMode(acc, wantVideo) || IVLTextMatchesMode(aid, wantVideo)) {
+                if (!btn.selected) {
+                    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                }
+                return YES;
+            }
+        }
+    }
+
+    // Custom YTM AVSwitch containers (e.g. YTMAVSwitch / YTMAudioVideoSwitch)
+    if ([clsName containsString:@"AVSwitch"] || [clsName containsString:@"AudioVideoSwitch"] || [clsName containsString:@"SongVideoSwitch"]) {
+        SEL sel = wantVideo ? NSSelectorFromString(@"selectVideo") : NSSelectorFromString(@"selectSong");
+        if ([v respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [v performSelector:sel];
+#pragma clang diagnostic pop
+            return YES;
+        }
+    }
+
+    for (UIView *sub in v.subviews) {
+        if (IVLTryToggleAVInView(sub, wantVideo, depth + 1)) return YES;
+    }
+    return NO;
 }
-@end
 
-@interface IVLVideoViewerViewController () <WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
-@end
+static BOOL IVLSwitchYTMToVideoMode(BOOL wantVideo) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (IVLTryToggleAVInView(w, wantVideo, 0)) return YES;
+        }
+    }
+    return NO;
+}
 
 @implementation IVLVideoViewerViewController {
     NSString *_vid, *_videoTitle;
     IVLTrack *_track;
-    BOOL _sync, _ready, _failed, _resolveCurrent, _pausedYTM, _started;
-    double _offset, _videoDuration;
-    WKWebView *_web;
+    BOOL _resolveCurrent;
+    BOOL _switchedToVideo;
+    BOOL _attachedNative;
+
+    // Saved original host state for YTPlayerViewController.view so we restore it 100% cleanly on close
+    __weak UIView *_borrowedView;
+    __weak UIView *_origSuperview;
+    NSUInteger _origIndex;
+    CGRect _origFrame;
+    UIViewAutoresizing _origAutoresizing;
+    BOOL _origTranslates;
+    BOOL _origHidden;
+    CGFloat _origAlpha;
+    CGFloat _origCornerRadius;
+    NSArray<NSLayoutConstraint *> *_savedConstraints;
+
     UIView *_videoBox;
-    UIActivityIndicatorView *_spinner;
-    UILabel *_titleLabel, *_status, *_offsetLabel;
-    UISegmentedControl *_mode;
-    UIStackView *_offsetRow;
-    UIButton *_openButton, *_searchButton;
+    UILabel *_placeholderLabel;
+    UILabel *_titleLabel, *_artistLabel, *_lyricLabel, *_status;
+    UISegmentedControl *_avMode;
+    UISlider *_scrubber;
+    UILabel *_elapsedLabel, *_durationLabel;
+    UIButton *_back10Btn, *_playBtn, *_fwd10Btn;
+    UIButton *_playInYTMButton, *_searchButton, *_openButton;
     NSTimer *_timer;
+    BOOL _scrubbing;
 }
 
 - (instancetype)initWithVideoID:(NSString *)videoID title:(NSString *)title sync:(BOOL)sync {
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _vid = IVLVTValidID(videoID) ? [videoID copy] : nil;
         _videoTitle = [title copy];
-        _sync = sync;
         _track = [IVLPlaybackManager shared].track;
     }
     return self;
@@ -304,7 +351,6 @@ static NSString *const kIVLVTEmbedHTML =
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _track = [IVLPlaybackManager shared].track;
         _videoTitle = [_track.title copy];
-        _sync = YES;
         _resolveCurrent = YES;
     }
     return self;
@@ -312,6 +358,7 @@ static NSString *const kIVLVTEmbedHTML =
 
 - (void)dealloc {
     [_timer invalidate];
+    [self restoreNativePlayerView];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -326,6 +373,15 @@ static NSString *const kIVLVTEmbedHTML =
     return b;
 }
 
+- (UIButton *)transportButton:(NSString *)symbol size:(CGFloat)pt action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *sc = [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightSemibold];
+    [b setImage:[UIImage systemImageNamed:symbol withConfiguration:sc] forState:UIControlStateNormal];
+    b.tintColor = UIColor.labelColor;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = IVLLoc(@"mv_title");
@@ -334,94 +390,88 @@ static NSString *const kIVLVTEmbedHTML =
         self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:self action:@selector(close)];
     }
 
-    WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
-    cfg.allowsInlineMediaPlayback = YES;
-    cfg.allowsPictureInPictureMediaPlayback = NO;   // no Picture in Picture (clean policy)
-    cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
-    IVLVTScriptProxy *proxy = [IVLVTScriptProxy new];
-    proxy.target = self;
-    [cfg.userContentController addScriptMessageHandler:proxy name:@"ivl"];
-    _web = [[WKWebView alloc] initWithFrame:CGRectZero configuration:cfg];
-    _web.opaque = NO;
-    _web.backgroundColor = UIColor.blackColor;
-    _web.scrollView.backgroundColor = UIColor.blackColor;
-    _web.scrollView.scrollEnabled = NO;
-    _web.navigationDelegate = self;
-    _web.UIDelegate = self;
-    _web.translatesAutoresizingMaskIntoConstraints = NO;
-
     _videoBox = [UIView new];
     _videoBox.backgroundColor = UIColor.blackColor;
     _videoBox.layer.cornerRadius = 12;
     _videoBox.layer.cornerCurve = kCACornerCurveContinuous;
     _videoBox.clipsToBounds = YES;
     _videoBox.translatesAutoresizingMaskIntoConstraints = NO;
-    [_videoBox addSubview:_web];
 
-    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
-    _spinner.color = UIColor.whiteColor;
-    _spinner.hidesWhenStopped = YES;
-    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [_videoBox addSubview:_spinner];
-    [_spinner startAnimating];
+    _placeholderLabel = [UILabel new];
+    _placeholderLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _placeholderLabel.textColor = UIColor.secondaryLabelColor;
+    _placeholderLabel.textAlignment = NSTextAlignmentCenter;
+    _placeholderLabel.numberOfLines = 0;
+    _placeholderLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_videoBox addSubview:_placeholderLabel];
 
     _titleLabel = [UILabel new];
     _titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     _titleLabel.numberOfLines = 2;
-    _titleLabel.text = _videoTitle;
+
+    _artistLabel = [UILabel new];
+    _artistLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular];
+    _artistLabel.textColor = UIColor.secondaryLabelColor;
+    _artistLabel.numberOfLines = 1;
+
+    _lyricLabel = [UILabel new];
+    _lyricLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+    _lyricLabel.textColor = UIColor.secondaryLabelColor;
+    _lyricLabel.textAlignment = NSTextAlignmentCenter;
+    _lyricLabel.numberOfLines = 2;
 
     _status = [UILabel new];
-    _status.font = [UIFont systemFontOfSize:13];
+    _status.font = [UIFont systemFontOfSize:12.5];
     _status.textColor = UIColor.secondaryLabelColor;
     _status.numberOfLines = 0;
 
-    _mode = [[UISegmentedControl alloc] initWithItems:@[IVLLoc(@"mv_mode_sync"), IVLLoc(@"mv_mode_sound")]];
-    _mode.selectedSegmentIndex = _sync ? 0 : 1;
-    [_mode addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
+    // Native YouTube Music Song / Video toggle
+    _avMode = [[UISegmentedControl alloc] initWithItems:@[@"曲 / Song", @"動画 / Video"]];
+    _avMode.selectedSegmentIndex = 1;
+    [_avMode addTarget:self action:@selector(avModeChanged) forControlEvents:UIControlEventValueChanged];
 
-    UILabel *offTitle = [UILabel new];
-    offTitle.text = IVLLoc(@"mv_offset");
-    offTitle.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-    offTitle.textColor = UIColor.secondaryLabelColor;
-    [offTitle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    _offsetLabel = [UILabel new];
-    _offsetLabel.font = [UIFont monospacedDigitSystemFontOfSize:14 weight:UIFontWeightBold];
-    _offsetLabel.textAlignment = NSTextAlignmentCenter;
-    _offsetLabel.userInteractionEnabled = YES;
-    [_offsetLabel addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(resetOffset)]];
-    [_offsetLabel.widthAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
-    __weak typeof(self) ws = self;
-    UIButton *(^step)(NSString *, double) = ^UIButton *(NSString *t, double delta) {
-        UIButtonConfiguration *c = [UIButtonConfiguration grayButtonConfiguration];
-        c.title = t;
-        c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        c.contentInsets = NSDirectionalEdgeInsetsMake(6, 8, 6, 8);
-        return [UIButton buttonWithConfiguration:c primaryAction:[UIAction actionWithHandler:^(UIAction *a) { [ws adjustOffset:delta]; }]];
-    };
-    UIView *spacer = [UIView new];
-    [spacer setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisHorizontal];
-    [spacer setContentCompressionResistancePriority:1 forAxis:UILayoutConstraintAxisHorizontal];
-    _offsetRow = [[UIStackView alloc] initWithArrangedSubviews:@[offTitle, spacer, step(@"−1", -1.0), step(@"−0.2", -0.2), _offsetLabel, step(@"+0.2", 0.2), step(@"+1", 1.0)]];
-    _offsetRow.axis = UILayoutConstraintAxisHorizontal;
-    _offsetRow.alignment = UIStackViewAlignmentCenter;
-    _offsetRow.spacing = 6;
-    [self refreshOffsetLabel];
+    // Native scrubber + elapsed / total
+    _scrubber = [UISlider new];
+    _scrubber.minimumValue = 0;
+    _scrubber.maximumValue = 1;
+    [_scrubber addTarget:self action:@selector(scrubBegin) forControlEvents:UIControlEventTouchDown];
+    [_scrubber addTarget:self action:@selector(scrubChanged) forControlEvents:UIControlEventValueChanged];
+    [_scrubber addTarget:self action:@selector(scrubEnd) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
 
-    _searchButton = [self buttonWithTitle:IVLLoc(@"mv_search_videos") symbol:@"magnifyingglass" filled:YES action:@selector(searchVideos)];
-    _searchButton.hidden = YES;
+    _elapsedLabel = [UILabel new];
+    _elapsedLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium];
+    _elapsedLabel.textColor = UIColor.secondaryLabelColor;
+    _durationLabel = [UILabel new];
+    _durationLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium];
+    _durationLabel.textColor = UIColor.secondaryLabelColor;
+    _durationLabel.textAlignment = NSTextAlignmentRight;
+    UIStackView *timeRow = [[UIStackView alloc] initWithArrangedSubviews:@[_elapsedLabel, _durationLabel]];
+    timeRow.axis = UILayoutConstraintAxisHorizontal;
+    timeRow.distribution = UIStackViewDistributionFillEqually;
+
+    // Transport buttons (-10s, Play/Pause, +10s)
+    _back10Btn = [self transportButton:@"gobackward.10" size:22 action:@selector(skipBack10)];
+    _playBtn = [self transportButton:@"pause.fill" size:28 action:@selector(togglePlayPause)];
+    _fwd10Btn = [self transportButton:@"goforward.10" size:22 action:@selector(skipFwd10)];
+    UIStackView *transport = [[UIStackView alloc] initWithArrangedSubviews:@[_back10Btn, _playBtn, _fwd10Btn]];
+    transport.axis = UILayoutConstraintAxisHorizontal;
+    transport.distribution = UIStackViewDistributionEqualSpacing;
+    transport.alignment = UIStackViewAlignmentCenter;
+    transport.layoutMargins = UIEdgeInsetsMake(0, 48, 0, 48);
+    transport.layoutMarginsRelativeArrangement = YES;
+
+    _playInYTMButton = [self buttonWithTitle:@"YouTube Music でこの動画を再生" symbol:@"play.circle.fill" filled:YES action:@selector(playSelectedInYTM)];
+    _playInYTMButton.hidden = YES;
+    _searchButton = [self buttonWithTitle:IVLLoc(@"mv_search_videos") symbol:@"magnifyingglass" filled:NO action:@selector(searchVideos)];
     _openButton = [self buttonWithTitle:IVLLoc(@"mv_open_youtube") symbol:@"arrow.up.right.square" filled:NO action:@selector(openInYouTube)];
-    _openButton.hidden = YES;
 
-    UILabel *footer = [UILabel new];
-    footer.text = IVLLoc(@"mv_footer");
-    footer.font = [UIFont systemFontOfSize:12];
-    footer.textColor = UIColor.tertiaryLabelColor;
-    footer.numberOfLines = 0;
-
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_videoBox, _titleLabel, _status, _mode, _offsetRow, _searchButton, _openButton, footer]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        _videoBox, _titleLabel, _artistLabel, _lyricLabel, _avMode, _scrubber, timeRow, transport, _status, _playInYTMButton, _searchButton, _openButton
+    ]];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
-    [stack setCustomSpacing:8 afterView:_titleLabel];
+    stack.spacing = 10;
+    [stack setCustomSpacing:2 afterView:_titleLabel];
+    [stack setCustomSpacing:2 afterView:_scrubber];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIScrollView *scroll = [UIScrollView new];
@@ -441,142 +491,169 @@ static NSString *const kIVLVTEmbedHTML =
         [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-16],
         [_videoBox.heightAnchor constraintEqualToAnchor:_videoBox.widthAnchor multiplier:9.0 / 16.0],
-        [_web.topAnchor constraintEqualToAnchor:_videoBox.topAnchor],
-        [_web.bottomAnchor constraintEqualToAnchor:_videoBox.bottomAnchor],
-        [_web.leadingAnchor constraintEqualToAnchor:_videoBox.leadingAnchor],
-        [_web.trailingAnchor constraintEqualToAnchor:_videoBox.trailingAnchor],
-        [_spinner.centerXAnchor constraintEqualToAnchor:_videoBox.centerXAnchor],
-        [_spinner.centerYAnchor constraintEqualToAnchor:_videoBox.centerYAnchor],
+        [_placeholderLabel.centerXAnchor constraintEqualToAnchor:_videoBox.centerXAnchor],
+        [_placeholderLabel.centerYAnchor constraintEqualToAnchor:_videoBox.centerYAnchor],
+        [_placeholderLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_videoBox.leadingAnchor constant:16],
+        [_placeholderLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_videoBox.trailingAnchor constant:-16],
     ]];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc addObserver:self selector:@selector(appWillResignActive) name:UIApplicationWillResignActiveNotification object:nil];
-    [nc addObserver:self selector:@selector(appDidBecomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(onTrackChanged) name:IVLTrackDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(refreshTick) name:IVLLyricsDidChangeNotification object:nil];
 
-    _offsetRow.hidden = !_sync;
-    [self start];
+    [self refreshTrackMetadata];
+    [self attachNativePlayerView];
+    if (_resolveCurrent) {
+        _switchedToVideo = IVLSwitchYTMToVideoMode(YES);
+    } else if (_vid.length) {
+        NSString *curVid = [IVLPlaybackManager shared].track.youtubeVideoID ?: [IVLPlaybackManager shared].track.videoID;
+        if (![_vid isEqualToString:curVid ?: @""]) {
+            _playInYTMButton.hidden = NO;
+            _status.text = @"選択した動画は YouTube Music のネイティブプレイヤーで直接再生できます（ログイン済み・広告なし）。";
+        } else {
+            _switchedToVideo = IVLSwitchYTMToVideoMode(YES);
+        }
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (_borrowedView && _borrowedView.superview == _videoBox) {
+        _borrowedView.frame = _videoBox.bounds;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (!_attachedNative) [self attachNativePlayerView];
     [self startTimer];
+    [self refreshTick];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self stopTimer];
-}
-
-- (void)viewDidDisappear:(BOOL)animated {
-    [super viewDidDisappear:animated];
     BOOL leaving = self.isMovingFromParentViewController || self.isBeingDismissed || self.navigationController.isBeingDismissed || !self.navigationController;
     if (leaving) {
-        [_web evaluateJavaScript:@"ivlStop()" completionHandler:nil];
-        [_web loadHTMLString:@"<html></html>" baseURL:nil];
-        _ready = NO;
-        [self resumeYTM];
-    } else if (_ready) {
-        [_web evaluateJavaScript:@"ivlPause()" completionHandler:nil];   // covered by another screen
+        [self restoreNativePlayerView];
     }
 }
 
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
-
-#pragma mark Loading
-
-- (void)start {
-    if (_started) return;
-    _started = YES;
-    if (_vid) { [self loadPlayer]; return; }
-    if (!_resolveCurrent || !_track) { [self showNotFound]; return; }
-    _status.text = IVLLoc(@"mv_finding");
-    NSString *base = [[IVLPlaybackManager shared] captionVideoIDForTrack:_track] ?: _track.youtubeVideoID;
-    if (IVLVTValidID(base)) { [self resolveFrom:base]; return; }
-    __weak typeof(self) ws = self;
-    [[IVLLyricsService shared] youtubeVideoIDForTrack:_track completion:^(NSString *vid) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (IVLVTValidID(vid)) [ws resolveFrom:vid]; else [ws showNotFound];
-        });
-    }];
+- (void)close {
+    [self restoreNativePlayerView];
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-- (void)resolveFrom:(NSString *)vid {
-    __weak typeof(self) ws = self;
-    IVLVTMusicVideoFor(vid, ^(NSString *mv) {
-        __strong typeof(ws) ss = ws;
-        if (!ss) return;
-        if (!IVLVTValidID(mv)) { [ss showNotFound]; return; }
-        ss->_vid = mv;
-        [ss loadPlayer];
-    });
+#pragma mark - Native YTPlayerViewController.view Borrowing
+
+- (void)attachNativePlayerView {
+    UIViewController *playerVC = [IVLPlaybackManager shared].player;
+    UIView *pv = playerVC.view;
+    if (!pv || pv == _videoBox || [pv isDescendantOfView:_videoBox]) {
+        if (!pv) {
+            _placeholderLabel.hidden = NO;
+            _placeholderLabel.text = @"YouTube Music の再生画面から曲または動画を再生してください。";
+        }
+        return;
+    }
+
+    [self restoreNativePlayerView];
+
+    UIView *origSuper = pv.superview;
+    if (!origSuper) {
+        _placeholderLabel.hidden = NO;
+        _placeholderLabel.text = @"YouTube Music のネイティブプレイヤーを取得できませんでした。";
+        return;
+    }
+
+    // Snapshot AutoLayout constraints referencing `pv` in its original superview so we restore them cleanly
+    NSMutableArray<NSLayoutConstraint *> *saved = [NSMutableArray array];
+    for (NSLayoutConstraint *c in origSuper.constraints) {
+        if (c.firstItem == pv || c.secondItem == pv) [saved addObject:c];
+    }
+    _savedConstraints = saved;
+    _borrowedView = pv;
+    _origSuperview = origSuper;
+    _origIndex = [origSuper.subviews indexOfObject:pv];
+    _origFrame = pv.frame;
+    _origAutoresizing = pv.autoresizingMask;
+    _origTranslates = pv.translatesAutoresizingMaskIntoConstraints;
+    _origHidden = pv.hidden;
+    _origAlpha = pv.alpha;
+    _origCornerRadius = pv.layer.cornerRadius;
+
+    pv.translatesAutoresizingMaskIntoConstraints = YES;
+    pv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    pv.frame = _videoBox.bounds;
+    pv.hidden = NO;
+    pv.alpha = 1.0;
+    pv.layer.cornerRadius = 0;
+    [_videoBox addSubview:pv];
+    _placeholderLabel.hidden = YES;
+    _attachedNative = YES;
 }
 
-- (void)showNotFound {
-    [_spinner stopAnimating];
-    _status.text = IVLLoc(@"mv_not_found");
-    _status.textColor = UIColor.secondaryLabelColor;
-    _searchButton.hidden = NO;
-    _mode.enabled = NO;
+- (void)restoreNativePlayerView {
+    UIView *pv = _borrowedView;
+    UIView *origSuper = _origSuperview;
+    if (pv && origSuper && pv.superview == _videoBox) {
+        [pv removeFromSuperview];
+        pv.translatesAutoresizingMaskIntoConstraints = _origTranslates;
+        pv.autoresizingMask = _origAutoresizing;
+        pv.frame = _origFrame;
+        pv.hidden = _origHidden;
+        pv.alpha = _origAlpha;
+        pv.layer.cornerRadius = _origCornerRadius;
+        NSUInteger idx = MIN(_origIndex, origSuper.subviews.count);
+        [origSuper insertSubview:pv atIndex:idx];
+        if (_savedConstraints.count) {
+            @try { [NSLayoutConstraint activateConstraints:_savedConstraints]; } @catch (__unused id e) {}
+        }
+        [origSuper setNeedsLayout];
+        [origSuper layoutIfNeeded];
+    }
+    _borrowedView = nil;
+    _origSuperview = nil;
+    _savedConstraints = nil;
+    _attachedNative = NO;
 }
 
-- (double)targetTime { return [IVLPlaybackManager shared].rawTimeMs / 1000.0 + _offset; }
+#pragma mark - Controls & Sync
 
-- (void)loadPlayer {
-    if (!IVLVTValidID(_vid)) return;
-    _failed = NO;
-    _ready = NO;
-    _status.text = nil;
-    _searchButton.hidden = YES;
-    _openButton.hidden = NO;
-    _mode.enabled = YES;
-    [_spinner startAnimating];
-    NSString *origin = IVLVTEmbedOrigin();
-    long start = _sync ? (long)floor(MAX(0, [self targetTime])) : 0;
-    NSString *html = kIVLVTEmbedHTML;
-    html = [html stringByReplacingOccurrencesOfString:@"__VID__" withString:_vid];
-    html = [html stringByReplacingOccurrencesOfString:@"__ORIGIN__" withString:origin];
-    html = [html stringByReplacingOccurrencesOfString:@"__MUTED__" withString:(_sync ? @"true" : @"false")];
-    html = [html stringByReplacingOccurrencesOfString:@"__START__" withString:[NSString stringWithFormat:@"%ld", start]];
-    [_web loadHTMLString:html baseURL:[NSURL URLWithString:[origin stringByAppendingString:@"/"]]];
-    if (!_sync) [self pauseYTM];
+- (void)onTrackChanged {
+    _track = [IVLPlaybackManager shared].track;
+    [self refreshTrackMetadata];
+    if (!_attachedNative || _borrowedView.superview != _videoBox) {
+        [self attachNativePlayerView];
+    }
 }
 
-#pragma mark Modes & sync
-
-- (void)pauseYTM {
-    if (!_pausedYTM && [IVLRemoteControl isPlaying]) _pausedYTM = [IVLRemoteControl pause];
+- (void)refreshTrackMetadata {
+    IVLTrack *t = [IVLPlaybackManager shared].track;
+    _track = t;
+    _titleLabel.text = (_videoTitle.length && !_resolveCurrent) ? _videoTitle : (t.title ?: IVLLoc(@"nothing_playing"));
+    _artistLabel.text = t.artist ?: @"";
+    if (_resolveCurrent) {
+        _vid = t.youtubeVideoID ?: t.videoID;
+    }
+    _openButton.hidden = !IVLVTValidID(_vid);
 }
 
-- (void)resumeYTM {
-    if (!_pausedYTM) return;
-    _pausedYTM = NO;
-    [IVLRemoteControl play];
-}
-
-- (void)modeChanged {
+- (void)avModeChanged {
     [[UISelectionFeedbackGenerator new] selectionChanged];
-    _sync = _mode.selectedSegmentIndex == 0;
-    [self applyMode];
-}
-
-- (void)applyMode {
-    _offsetRow.hidden = !_sync;
-    if (_ready) [_web evaluateJavaScript:[NSString stringWithFormat:@"ivlSetMuted(%@)", _sync ? @"true" : @"false"] completionHandler:nil];
-    if (_sync) {
-        [self resumeYTM];
-        [self startTimer];
-        [self syncNow];
+    BOOL wantVideo = (_avMode.selectedSegmentIndex == 1);
+    BOOL ok = IVLSwitchYTMToVideoMode(wantVideo);
+    if (!ok) {
+        _status.text = wantVideo ? @"この曲は動画版がないか、現在モード切替ボタンが利用できません。" : @"曲モードへ切り替えできませんでした。";
     } else {
-        [self stopTimer];
-        [self pauseYTM];
-        if (_ready) [_web evaluateJavaScript:@"ivlPlay()" completionHandler:nil];
+        _status.text = nil;
     }
 }
 
 - (void)startTimer {
-    if (_timer || !_sync || !_ready || _failed) return;
+    if (_timer) return;
     __weak typeof(self) ws = self;
-    _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { [ws syncNow]; }];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) { [ws refreshTick]; }];
 }
 
 - (void)stopTimer {
@@ -584,53 +661,83 @@ static NSString *const kIVLVTEmbedHTML =
     _timer = nil;
 }
 
-- (void)syncNow {
-    if (!_ready || !_sync || _failed) return;
-    // YouTube Music keeps running in the background: never drive the video from there
-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-    double t = [self targetTime];
-    BOOL playing = [IVLRemoteControl isPlaying] && t >= 0 && (_videoDuration <= 0 || t < _videoDuration - 0.25);
-    t = MAX(0, _videoDuration > 0 ? MIN(t, _videoDuration) : t);
-    [_web evaluateJavaScript:[NSString stringWithFormat:@"ivlSync(%.3f,%@)", t, playing ? @"true" : @"false"] completionHandler:nil];
+- (void)refreshTick {
+    IVLPlaybackManager *pm = [IVLPlaybackManager shared];
+    double dur = pm.track.duration;
+    double cur = pm.rawTimeMs / 1000.0;
+    if (!_scrubbing) {
+        _scrubber.enabled = dur > 0;
+        _scrubber.value = (dur > 0) ? (float)MAX(0.0, MIN(1.0, cur / dur)) : 0.0f;
+        _elapsedLabel.text = IVLVTClockString(cur);
+        _durationLabel.text = dur > 0 ? IVLVTClockString(dur) : @"--:--";
+    }
+    BOOL playing = [IVLRemoteControl isPlaying];
+    UIImageSymbolConfiguration *sc = [UIImageSymbolConfiguration configurationWithPointSize:28 weight:UIImageSymbolWeightSemibold];
+    [_playBtn setImage:[UIImage systemImageNamed:(playing ? @"pause.fill" : @"play.fill") withConfiguration:sc] forState:UIControlStateNormal];
+
+    NSString *line = [pm currentLineText];
+    _lyricLabel.text = [line isEqualToString:@"♪"] ? @"• • •" : (line ?: @"");
 }
 
-- (void)appWillResignActive {
-    [self stopTimer];
-    if (_ready) [_web evaluateJavaScript:@"ivlPause()" completionHandler:nil];   // no background / PiP playback
+- (void)scrubBegin { _scrubbing = YES; }
+- (void)scrubChanged {
+    double dur = [IVLPlaybackManager shared].track.duration;
+    _elapsedLabel.text = IVLVTClockString(_scrubber.value * dur);
+}
+- (void)scrubEnd {
+    _scrubbing = NO;
+    IVLPlaybackManager *pm = [IVLPlaybackManager shared];
+    double dur = pm.track.duration;
+    if (dur > 0) {
+        NSInteger targetMs = (NSInteger)(_scrubber.value * dur * 1000.0);
+        [pm seekToMs:targetMs + [IVLSettings integerForKey:IVLKeyGlobalOffset] + [pm songOffsetMs]];
+    }
 }
 
-- (void)appDidBecomeActive {
-    if (self.viewIfLoaded.window) [self startTimer];
+- (void)togglePlayPause {
+    [[UIImpactFeedbackGenerator new] impactOccurred];
+    [IVLRemoteControl togglePlayPause];
+    [self refreshTick];
 }
 
-- (void)adjustOffset:(double)delta {
-    _offset = round((_offset + delta) * 10.0) / 10.0;
-    [[UISelectionFeedbackGenerator new] selectionChanged];
-    [self refreshOffsetLabel];
-    [self syncNow];
+- (void)skipBack10 {
+    [[UIImpactFeedbackGenerator new] impactOccurred];
+    IVLPlaybackManager *pm = [IVLPlaybackManager shared];
+    NSInteger raw = MAX(0, pm.rawTimeMs - 10000);
+    [pm seekToMs:raw + [IVLSettings integerForKey:IVLKeyGlobalOffset] + [pm songOffsetMs]];
+    [self refreshTick];
 }
 
-- (void)resetOffset {
-    _offset = 0;
-    [self refreshOffsetLabel];
-    [self syncNow];
+- (void)skipFwd10 {
+    [[UIImpactFeedbackGenerator new] impactOccurred];
+    IVLPlaybackManager *pm = [IVLPlaybackManager shared];
+    NSInteger maxMs = pm.track.duration > 0 ? (NSInteger)(pm.track.duration * 1000.0) : (pm.rawTimeMs + 10000);
+    NSInteger raw = MIN(maxMs, pm.rawTimeMs + 10000);
+    [pm seekToMs:raw + [IVLSettings integerForKey:IVLKeyGlobalOffset] + [pm songOffsetMs]];
+    [self refreshTick];
 }
 
-- (void)refreshOffsetLabel { _offsetLabel.text = [NSString stringWithFormat:@"%+.1fs", _offset]; }
+#pragma mark - Actions
 
-- (void)updateLengthNote {
-    double song = _track.duration;
-    if (_failed || song <= 0 || _videoDuration <= 0) return;
-    double diff = _videoDuration - song;
-    if (fabs(diff) <= 2.5) { _status.text = nil; return; }
-    _status.text = [NSString stringWithFormat:IVLLoc(@"mv_length_diff_fmt"), diff];
-    _status.textColor = UIColor.secondaryLabelColor;
+- (void)playSelectedInYTM {
+    if (!IVLVTValidID(_vid)) return;
+    NSURL *ytmURL = [NSURL URLWithString:[NSString stringWithFormat:@"youtubemusic://watch?v=%@", _vid]];
+    [self restoreNativePlayerView];
+    [UIApplication.sharedApplication openURL:ytmURL options:@{} completionHandler:nil];
+    _playInYTMButton.hidden = YES;
+    _status.text = nil;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [ws attachNativePlayerView];
+    });
 }
-
-#pragma mark Actions
 
 - (void)openInYouTube {
     if (!IVLVTValidID(_vid)) return;
+    // Pause YouTube Music first so YouTube's audio session / Picture in Picture isn't interrupted
+    if ([IVLRemoteControl isPlaying]) {
+        [IVLRemoteControl pause];
+    }
     NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/watch?v=%@", _vid]];
     [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
 }
@@ -640,58 +747,6 @@ static NSString *const kIVLVTEmbedHTML =
     s.track = _track;
     s.watchMode = YES;
     [self.navigationController pushViewController:s animated:YES];
-}
-
-#pragma mark WebKit
-
-- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
-    NSDictionary *b = IVLVTDict(message.body);
-    NSString *type = IVLVTStr(b[@"t"]);
-    id d = b[@"d"];
-    if ([d respondsToSelector:@selector(doubleValue)] && [d doubleValue] > 0) _videoDuration = [d doubleValue];
-    if ([type isEqualToString:@"ready"]) {
-        _ready = YES;
-        [_spinner stopAnimating];
-        [self applyMode];
-        [self updateLengthNote];
-    } else if ([type isEqualToString:@"state"]) {
-        [_spinner stopAnimating];
-        [self updateLengthNote];
-    } else if ([type isEqualToString:@"error"]) {
-        id code = b[@"c"];
-        long c = [code respondsToSelector:@selector(longValue)] ? [code longValue] : 0;
-        _failed = YES;
-        [self stopTimer];
-        [self resumeYTM];
-        [_spinner stopAnimating];
-        _status.text = [NSString stringWithFormat:IVLLoc(@"mv_embed_error_fmt"), c];
-        _status.textColor = UIColor.systemOrangeColor;
-        _openButton.hidden = NO;
-    }
-}
-
-- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
-    // links inside the player (YouTube logo, title, end screen) open outside instead of replacing the embed
-    if (action.targetFrame.isMainFrame && action.navigationType == WKNavigationTypeLinkActivated) {
-        NSURL *u = action.request.URL;
-        if (u) [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
-        decisionHandler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    decisionHandler(WKNavigationActionPolicyAllow);
-}
-
-- (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
-   forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)windowFeatures {
-    NSURL *u = action.request.URL;
-    if ([u.scheme isEqualToString:@"https"] || [u.scheme isEqualToString:@"http"]) {
-        [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
-    }
-    return nil;
-}
-
-- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
-    if (_vid && !_failed && self.viewIfLoaded.window) [self loadPlayer];
 }
 
 @end
