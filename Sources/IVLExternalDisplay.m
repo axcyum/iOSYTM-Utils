@@ -33,7 +33,7 @@ static UIImage *IVLPreblurredStageBackground(UIImage *source) {
     @try {
         static CIContext *ci;
         static dispatch_once_t once;
-        dispatch_once(&once, ^{ ci = [CIContext contextWithOptions:@{ kCIContextCacheIntermediates: @NO }]; });
+        dispatch_once(&once, ^{ ci = [CIContext contextWithOptions:@{ kCIContextUseSoftwareRenderer: @YES, kCIContextCacheIntermediates: @NO }]; });
         CIImage *inImg = [[CIImage alloc] initWithImage:scaled];
         CIFilter *f = [CIFilter filterWithName:@"CIGaussianBlur"];
         [f setValue:[inImg imageByClampingToExtent] forKey:kCIInputImageKey];
@@ -820,7 +820,7 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
     IVLSceneCfgFn orig = (IVLSceneCfgFn)method_getImplementation(m);
     IMP rep = imp_implementationWithBlock(^UISceneConfiguration *(id selfDel, UIApplication *app, UISceneSession *session, UISceneConnectionOptions *opts) {
         if (IVLIsExternalSceneRole(session.role)) {
-            UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:@"IVLExternalDisplay" sessionRole:session.role];
+            UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:nil sessionRole:session.role];
             cfg.delegateClass = [IVLExternalSceneDelegate class];
             return cfg;
         }
