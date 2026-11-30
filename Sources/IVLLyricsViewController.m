@@ -12,6 +12,7 @@
 #import "IVLProviderPickerViewController.h"
 #import "IVLSettingsViewController.h"
 #import "IVLRemoteControl.h"
+#import "IVLVideoTools.h"
 
 #pragma mark - Helpers
 
@@ -820,6 +821,10 @@ static void IVLSetToolOn(UIButton *b, BOOL on) {
     }
     [lyricsChildren addObject:srcAct];
     [lyricsChildren addObject:[UIAction actionWithTitle:IVLLoc(@"menu_search") image:[UIImage systemImageNamed:@"magnifyingglass"] identifier:nil handler:^(UIAction *a) { [ws openSearch]; }]];
+    [lyricsChildren addObject:[UIAction actionWithTitle:IVLLoc(@"menu_video_captions") image:[UIImage systemImageNamed:@"captions.bubble"] identifier:nil handler:^(UIAction *a) {
+        __strong typeof(ws) ss = ws;
+        if (ss) IVLPresentVideoCaptionSearch(ss);
+    }]];
     [lyricsChildren addObject:[UIAction actionWithTitle:IVLLoc(@"menu_reload") image:[UIImage systemImageNamed:@"arrow.clockwise"] identifier:nil handler:^(UIAction *a) { [ws reload]; }]];
     if (m.lyrics) {
         [lyricsChildren addObject:[UIAction actionWithTitle:IVLLoc(@"menu_copy") image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a) {
@@ -830,9 +835,13 @@ static void IVLSetToolOn(UIButton *b, BOOL on) {
     UIMenu *lyricsSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:lyricsChildren];
 
     // 4. Tools & Settings section
+    UIAction *videoAct = [UIAction actionWithTitle:IVLLoc(@"menu_watch_mv") image:[UIImage systemImageNamed:@"play.rectangle"] identifier:nil handler:^(UIAction *a) {
+        __strong typeof(ws) ss = ws;
+        if (ss) IVLPresentMusicVideo(ss);
+    }];
     UIAction *shazamAct = [UIAction actionWithTitle:IVLLoc(@"menu_shazam") image:[UIImage systemImageNamed:@"shazam.logo"] identifier:nil handler:^(UIAction *a) { [ws openRecognizer]; }];
     UIAction *settingsAct = [UIAction actionWithTitle:IVLLoc(@"settings") image:[UIImage systemImageNamed:@"gearshape"] identifier:nil handler:^(UIAction *a) { [ws openSettings]; }];
-    UIMenu *sysSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shazamAct, settingsAct]];
+    UIMenu *sysSection = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[videoAct, shazamAct, settingsAct]];
 
     _moreButton.menu = [UIMenu menuWithTitle:@"" children:@[quickGrid, viewSection, lyricsSection, sysSection]];
     _panel.moreMenu = _moreButton.menu;

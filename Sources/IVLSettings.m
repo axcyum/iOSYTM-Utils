@@ -57,6 +57,7 @@ NSString *const IVLKeyOpenPlayer = @"openPlayer";
 NSString *const IVLKeyImmersivePlayer = @"immersivePlayer";
 NSString *const IVLKeyAMLyrics = @"amLyrics";
 NSString *const IVLKeyCoverFlow = @"coverFlow";
+NSString *const IVLKeyArtworkTilt = @"artworkTilt";
 NSString *const IVLKeyExternalDisplay = @"externalDisplay";
 NSString *const IVLKeyKaraokeMode = @"karaokeMode";
 NSString *const IVLKeyKaraokeStrength = @"karaokeStrength";
@@ -143,6 +144,7 @@ static NSString *IVLLocCaptionsName(void) {
             IVLKeyImmersivePlayer: @NO,
             IVLKeyAMLyrics: @NO,
             IVLKeyCoverFlow: @NO,
+            IVLKeyArtworkTilt: @YES,
             IVLKeyExternalDisplay: @NO,
             IVLKeyKaraokeMode: @NO,
             IVLKeyKaraokeStrength: @85.0,

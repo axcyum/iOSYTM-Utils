@@ -7,6 +7,7 @@
 #import "IVLLocalization.h"
 #import "IVLLyricsService+Private.h"
 #import "IVLSettingsViewController.h"
+#import "IVLVideoTools.h"
 
 /// All subtitle tracks of the video; picking one pins it to this song.
 @interface IVLCaptionTrackListViewController : UITableViewController
@@ -85,8 +86,16 @@ typedef NS_ENUM(NSInteger, IVLProbeState) { IVLProbeLoading, IVLProbeFound, IVLP
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 1) return _ids.count;
-    if (section == 2) return [IVLSettings boolForKey:IVLKeyProviderGitHub] ? 3 : 2;
+    if (section == 2) return [self toolRows].count;
     return 1;
+}
+
+/// Rows of the manual tools section, in display order.
+- (NSArray<NSString *> *)toolRows {
+    NSMutableArray<NSString *> *rows = [@[@"lrclib", @"video_captions"] mutableCopy];
+    if ([IVLSettings boolForKey:IVLKeyProviderGitHub]) [rows addObject:@"github"];
+    [rows addObject:@"file"];
+    return rows;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -128,8 +137,19 @@ typedef NS_ENUM(NSInteger, IVLProbeState) { IVLProbeLoading, IVLProbeFound, IVLP
         return c;
     }
     if (indexPath.section == 2) {
-        BOOL ghOn = [IVLSettings boolForKey:IVLKeyProviderGitHub];
-        if (indexPath.row == 0) {
+        NSString *tool = [self toolRows][indexPath.row];
+        if ([tool isEqualToString:@"video_captions"]) {
+            c.textLabel.text = IVLLoc(@"vcap_search");
+            NSString *vcapSrc = IVLLoc(@"vcap_source");
+            if ([pinned isEqualToString:@"captions_manual"] && [cur.source hasPrefix:vcapSrc]) {
+                c.detailTextLabel.text = [NSString stringWithFormat:@"✓ %@", cur.source];
+                c.detailTextLabel.textColor = UIColor.systemGreenColor;
+            } else {
+                c.detailTextLabel.text = IVLLoc(@"vcap_search_hint");
+            }
+            c.imageView.image = [UIImage systemImageNamed:@"captions.bubble"];
+            c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if ([tool isEqualToString:@"lrclib"]) {
             c.textLabel.text = IVLLoc(@"search_lyrics");
             if ([pinned isEqualToString:@"lrclib_manual"]) {
                 NSString *savedSrc = cur.source.length ? cur.source : @"LRCLIB";
@@ -140,7 +160,7 @@ typedef NS_ENUM(NSInteger, IVLProbeState) { IVLProbeLoading, IVLProbeFound, IVLP
             }
             c.imageView.image = [UIImage systemImageNamed:@"magnifyingglass"];
             c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (ghOn && indexPath.row == 1) {
+        } else if ([tool isEqualToString:@"github"]) {
             c.textLabel.text = IVLLoc(@"browse_github_lrc");
             if ([pinned isEqualToString:@"github_manual"]) {
                 NSString *savedSrc = cur.source.length ? cur.source : @"GitHub LRC";
@@ -241,10 +261,14 @@ typedef NS_ENUM(NSInteger, IVLProbeState) { IVLProbeLoading, IVLProbeFound, IVLP
         return;
     }
     if (indexPath.section == 2) {
-        BOOL ghOn = [IVLSettings boolForKey:IVLKeyProviderGitHub];
-        if (indexPath.row == 0) {
+        NSString *tool = [self toolRows][indexPath.row];
+        if ([tool isEqualToString:@"lrclib"]) {
             [self.navigationController pushViewController:[IVLSearchViewController new] animated:YES];
-        } else if (ghOn && indexPath.row == 1) {
+        } else if ([tool isEqualToString:@"video_captions"]) {
+            IVLVideoCaptionSearchViewController *vc = [IVLVideoCaptionSearchViewController new];
+            vc.track = _track;
+            [self.navigationController pushViewController:vc animated:YES];
+        } else if ([tool isEqualToString:@"github"]) {
             [self openGitHubLRCBrowser];
         } else {
             UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];

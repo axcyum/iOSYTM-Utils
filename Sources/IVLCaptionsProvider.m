@@ -74,6 +74,10 @@ static NSArray<NSDictionary *> *IVLCaptionTracksFromJSON(NSDictionary *player) {
     return out;
 }
 
+NSArray<NSDictionary *> *IVLCaptionTracksFromPlayerJSON(NSDictionary *player) {
+    return IVLCaptionTracksFromJSON([player isKindOfClass:[NSDictionary class]] ? player : @{});
+}
+
 /// Language the song is most likely sung in, from the title/artist script.
 static NSString *IVLGuessSongLanguage(IVLTrack *track) {
     NSString *s = [NSString stringWithFormat:@"%@ %@", track.title ?: @"", track.artist ?: @""];

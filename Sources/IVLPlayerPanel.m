@@ -23,6 +23,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <CoreImage/CoreImage.h>
+#import <CoreMotion/CoreMotion.h>
 
 // opacity tokens
 #define IVLPrimary   [UIColor colorWithWhite:1 alpha:0.92]
@@ -31,6 +32,26 @@
 #define IVLInactive  [UIColor colorWithWhite:1 alpha:0.22]
 
 static const CGFloat kPad = 26;
+
+// artwork tilt (device motion)
+static const CGFloat kTiltMaxAngle = 9.0 * M_PI / 180.0;   // framed cover: max 3D rotation
+static const CGFloat kTiltShift = 5;                        // framed cover: parallax shift (pt)
+static const CGFloat kTiltImmersiveShift = 9;               // full-bleed artwork: parallax drift (pt)
+static const CGFloat kTiltRange = 0.32;                     // gravity delta for a full tilt
+static const CGFloat kTiltSmoothing = 0.2;                  // low-pass per frame
+static const CGFloat kTiltRecenter = 0.006;                 // neutral pose follows the holding angle
+
+/// One motion manager for the process (Apple recommends a single instance). Pull mode only:
+/// the panel reads the latest sample from its per-frame refresh, so nothing runs while hidden.
+static CMMotionManager *IVLMotionManager(void) {
+    static CMMotionManager *m;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        m = [CMMotionManager new];
+        m.deviceMotionUpdateInterval = 1.0 / 60.0;
+    });
+    return m;
+}
 
 static NSString *IVLClock(double s) {
     long v = (long)MAX(0, floor(s));
@@ -496,6 +517,11 @@ static NSString *IVLClock(double s) {
     CAGradientLayer *_heroMask, *_blurMask;
     UIView *_grabber;
 
+    // artwork tilt
+    CAGradientLayer *_glare;
+    BOOL _tiltOn, _tiltHasBase;
+    CGPoint _tilt, _tiltBase;
+
     // compact header for Apple Music inline lyrics mode
     UIView *_compactHeader;
     UIImageView *_compactArt;
@@ -587,6 +613,17 @@ static NSString *IVLClock(double s) {
         _hero.backgroundColor = [UIColor colorWithWhite:1 alpha:0.06];
         _heroMask = [CAGradientLayer layer];
         [_artHost addSubview:_hero];
+
+        // soft specular highlight that slides across the cover while it tilts
+        _glare = [CAGradientLayer layer];
+        _glare.type = kCAGradientLayerRadial;
+        _glare.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.26].CGColor, (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+        _glare.startPoint = CGPointMake(0.5, 0.5);
+        _glare.endPoint = CGPointMake(1.3, 1.3);
+        _glare.opacity = 0;
+        _glare.actions = @{ @"opacity": [NSNull null], @"startPoint": [NSNull null], @"endPoint": [NSNull null],
+                            @"bounds": [NSNull null], @"position": [NSNull null] };
+        [_hero.layer addSublayer:_glare];
 
         _artTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(artTapped)];
         _artTap.delegate = self;
@@ -692,6 +729,9 @@ static NSString *IVLClock(double s) {
         [nc addObserver:self selector:@selector(reloadAMLyrics) name:IVLLyricsDidChangeNotification object:nil];
         [nc addObserver:self selector:@selector(trackDidChange) name:IVLTrackDidChangeNotification object:nil];
         [nc addObserver:self selector:@selector(artworkDidChange) name:IVLArtworkDidChangeNotification object:nil];
+        [nc addObserver:self selector:@selector(updateTiltActivation) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(tiltAppWillResignActive) name:UIApplicationWillResignActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(updateTiltActivation) name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
 
         [self syncVolume];
         [self updateAudioRoute];
@@ -701,6 +741,7 @@ static NSString *IVLClock(double s) {
 }
 
 - (void)dealloc {
+    if (_tiltOn) [IVLMotionManager() stopDeviceMotionUpdates];
     [_amResumeTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     @try { [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"]; } @catch (__unused NSException *e) {}
@@ -906,6 +947,105 @@ static NSString *IVLClock(double s) {
         [self refreshAMOffsetUI];
         [self updateAMLyricsProgress];
     }
+    if (!k || [k isEqualToString:IVLKeyArtworkTilt] || [k isEqualToString:IVLKeyImmersivePlayer]) {
+        [self updateTiltActivation];
+        if (_tiltOn) [self applyTilt:_tilt];
+    }
+}
+
+#pragma mark - Artwork Tilt (device motion)
+
+- (BOOL)wantsTilt {
+    if (![IVLSettings boolForKey:IVLKeyArtworkTilt] || UIAccessibilityIsReduceMotionEnabled()) return NO;
+    if (!self.window || self.hidden || _lyricsMode) return NO;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return NO;
+    return IVLMotionManager().deviceMotionAvailable;
+}
+
+- (void)updateTiltActivation { [self setTiltRunning:[self wantsTilt]]; }
+
+- (void)tiltAppWillResignActive { [self setTiltRunning:NO]; }
+
+- (void)setTiltRunning:(BOOL)on {
+    if (on == _tiltOn) return;
+    _tiltOn = on;
+    CMMotionManager *mm = IVLMotionManager();
+    if (on) {
+        _tiltHasBase = NO;
+        _tilt = CGPointZero;
+        if (!mm.deviceMotionActive) [mm startDeviceMotionUpdates];
+    } else {
+        if (mm.deviceMotionActive) [mm stopDeviceMotionUpdates];
+        _tilt = CGPointZero;
+        [self applyTilt:CGPointZero];
+    }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self updateTiltActivation];
+}
+
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    [self updateTiltActivation];
+}
+
+/// Called from -refresh (every frame while the player page is visible).
+- (void)stepTilt {
+    if (!_tiltOn) return;
+    CMDeviceMotion *dm = IVLMotionManager().deviceMotion;
+    if (!dm) return;
+    CMAcceleration g = dm.gravity;
+    // gravity in screen axes (x = right, y = up) for the current interface orientation
+    double sx = g.x, sy = g.y;
+    UIInterfaceOrientation o = self.window.windowScene.interfaceOrientation;
+    if (o == UIInterfaceOrientationLandscapeRight) { sx = -g.y; sy = g.x; }
+    else if (o == UIInterfaceOrientationLandscapeLeft) { sx = g.y; sy = -g.x; }
+    else if (o == UIInterfaceOrientationPortraitUpsideDown) { sx = -g.x; sy = -g.y; }
+
+    if (!_tiltHasBase) { _tiltBase = CGPointMake(sx, sy); _tiltHasBase = YES; }
+    _tiltBase.x += (sx - _tiltBase.x) * kTiltRecenter;
+    _tiltBase.y += (sy - _tiltBase.y) * kTiltRecenter;
+    CGFloat tx = MAX(-1, MIN(1, (sx - _tiltBase.x) / kTiltRange));
+    CGFloat ty = MAX(-1, MIN(1, (sy - _tiltBase.y) / kTiltRange));
+    CGPoint next = CGPointMake(_tilt.x + (tx - _tilt.x) * kTiltSmoothing, _tilt.y + (ty - _tilt.y) * kTiltSmoothing);
+    // skip sub-pixel changes so a resting phone does not keep the compositor busy
+    if (fabs(next.x - _tilt.x) < 0.0008 && fabs(next.y - _tilt.y) < 0.0008) return;
+    _tilt = next;
+    [self applyTilt:next];
+}
+
+- (void)applyTilt:(CGPoint)t {
+    BOOL immersive = [self isImmersive];
+    BOOL neutral = fabs(t.x) < 0.0001 && fabs(t.y) < 0.0001;
+    CATransform3D m = CATransform3DIdentity;
+    if (!neutral) {
+        if (immersive) {
+            // full-bleed artwork: gentle parallax drift, slightly enlarged so the edges never show
+            m = CATransform3DMakeScale(1.05, 1.05, 1);
+            m = CATransform3DTranslate(m, t.x * kTiltImmersiveShift, -t.y * kTiltImmersiveShift, 0);
+        } else {
+            // framed cover: floats like a card that keeps facing the viewer
+            m.m34 = -1.0 / 900.0;
+            m = CATransform3DRotate(m, -t.x * kTiltMaxAngle, 0, 1, 0);
+            m = CATransform3DRotate(m, t.y * kTiltMaxAngle, 1, 0, 0);
+            m = CATransform3DTranslate(m, t.x * kTiltShift, -t.y * kTiltShift, 0);
+        }
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _artHost.layer.sublayerTransform = m;
+    _artHost.layer.shadowOffset = (immersive || neutral) ? CGSizeMake(0, 12) : CGSizeMake(-t.x * 9, 12 + t.y * 7);
+    if (immersive || neutral) {
+        _glare.opacity = 0;
+    } else {
+        CGPoint c = CGPointMake(0.5 - t.x * 0.55, 0.5 + t.y * 0.55);
+        _glare.startPoint = c;
+        _glare.endPoint = CGPointMake(c.x + 0.8, c.y + 0.8);
+        _glare.opacity = (float)MIN(1.0, hypot(t.x, t.y)) * 0.85f;
+    }
+    [CATransaction commit];
 }
 
 - (void)trackDidChange {
@@ -941,6 +1081,7 @@ static NSString *IVLClock(double s) {
     }
     if (_lyricsMode == on) return;
     _lyricsMode = on;
+    [self updateTiltActivation];   // the cover is hidden in lyrics mode
     if (on) {
         _compactHeader.hidden = NO;
         _amStage.hidden = NO;
@@ -1502,7 +1643,9 @@ static NSString *IVLClock(double s) {
             _artHost.transform = CGAffineTransformMakeScale(0.86, 0.86);
         }
     }
+    _glare.frame = _hero.bounds;
     [CATransaction commit];
+    if (_tiltOn) [self applyTilt:_tilt];
 
     _grabber.frame = CGRectMake((W - 36) / 2, safe.top + 6, 36, 4);
 
@@ -1554,6 +1697,8 @@ static NSString *IVLClock(double s) {
 
     if (_lyricsMode) {
         [self updateAMLyricsProgress];
+    } else {
+        [self stepTilt];
     }
 
     BOOL playing = [IVLRemoteControl isPlaying];

@@ -34,7 +34,7 @@ ivLyricsYTM_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-functio
 Sources/IVLDiscord.mm_CFLAGS = -std=c++20 -fno-modules -fno-cxx-modules
 Sources/IVLDiscordLog.mm_CFLAGS = -std=c++20 -fno-modules -fno-cxx-modules
 ivLyricsYTM_SWIFTFLAGS = -swift-version 5
-ivLyricsYTM_FRAMEWORKS = UIKit Foundation QuartzCore CoreText CoreImage NaturalLanguage MediaPlayer WebKit Security Network AVFoundation AVKit AudioToolbox CoreMedia MediaToolbox ShazamKit UniformTypeIdentifiers
+ivLyricsYTM_FRAMEWORKS = UIKit Foundation QuartzCore CoreText CoreImage NaturalLanguage MediaPlayer WebKit Security Network AVFoundation AVKit AudioToolbox CoreMedia MediaToolbox ShazamKit UniformTypeIdentifiers CoreMotion
 ivLyricsYTM_WEAK_FRAMEWORKS = SwiftUI Translation FoundationModels
 
 ifneq ($(DISCORD_SDK),)

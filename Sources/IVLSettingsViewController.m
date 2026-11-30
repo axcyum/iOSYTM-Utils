@@ -275,10 +275,11 @@ extern void IVLScrobblerSetSecret(NSString *account, NSString *value);
     };
 
     IVLRow *coverFlow = [IVLRow type:IVLRowSwitch key:IVLKeyCoverFlow title:IVLLoc(@"cover_flow")];
+    IVLRow *artworkTilt = [IVLRow type:IVLRowSwitch key:IVLKeyArtworkTilt title:IVLLoc(@"artwork_tilt")];
 
     return @[
         [IVLSection title:IVLLoc(@"theme") footer:IVLLoc(@"footer_theme") rows:@[theme, accent, bg]],
-        [IVLSection title:IVLLoc(@"player_style") footer:IVLLoc(@"footer_player_style") rows:@[openPlayer, amLyrics, immersive, coverFlow]],
+        [IVLSection title:IVLLoc(@"player_style") footer:IVLLoc(@"footer_player_style") rows:@[openPlayer, amLyrics, immersive, artworkTilt, coverFlow]],
     ];
 }
 

@@ -27,7 +27,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// All caption tracks [{url, lang, name, asr}] that could be used, plus a label ("字幕"/"動画字幕") or a failure note.
 - (void)captionTrackListForTrack:(IVLTrack *)track completion:(void (^)(NSArray<NSDictionary *> *tracks, NSString *_Nullable label, NSString *_Nullable failure))completion;
 - (void)fetchCaptionTrack:(NSDictionary *)captionTrack durationMs:(NSInteger)durMs label:(NSString *)label completion:(IVLLyricsCompletion)done;
+/// InnerTube `player` response for any video id (captions, videoDetails, playabilityStatus).
+- (void)innerTubePlayer:(NSString *)vid completion:(void (^)(NSDictionary *_Nullable player))completion;
+/// Music video id of an audio-only song (the app's song/video switch), nil when there is none.
+- (void)musicVideoCounterpartFor:(NSString *)vid completion:(void (^)(NSString *_Nullable mv))completion;
 @end
+
+/// Caption tracks [{url, lang, name, asr}] of an InnerTube `player` response.
+FOUNDATION_EXPORT NSArray<NSDictionary *> *IVLCaptionTracksFromPlayerJSON(NSDictionary *_Nullable player);
 
 /// YouTube Music's own lyrics tab (InnerTube)
 @interface IVLLyricsService (YouTube)

@@ -60,6 +60,7 @@ extern NSString *const IVLKeyOpenPlayer;         // BOOL  lyrics screen opens on
 extern NSString *const IVLKeyImmersivePlayer;    // BOOL  Apple Music full-bleed hero UI (experimental, default NO)
 extern NSString *const IVLKeyAMLyrics;           // BOOL  Apple Music inline lyrics view (experimental, default NO)
 extern NSString *const IVLKeyCoverFlow;          // BOOL  iOS 6-style landscape Cover Flow (default NO)
+extern NSString *const IVLKeyArtworkTilt;        // BOOL  player artwork follows the device tilt (default YES, off with Reduce Motion)
 extern NSString *const IVLKeyExternalDisplay;    // BOOL  HDMI / AirPlay fullscreen lyrics stage (default NO)
 extern NSString *const IVLKeyKaraokeMode;        // BOOL  on-device center vocal removal (default NO)
 extern NSString *const IVLKeyKaraokeStrength;    // double 0..100 (default 85)
