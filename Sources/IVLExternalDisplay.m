@@ -745,13 +745,13 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
 @implementation IVLExternalDisplayManager {
     BOOL _started;
     BOOL _hookedAppDelegate;
+    BOOL _inBackground;
     UIWindow *_extWindow;
     UIWindowScene *_extScene;
     UIScreen *_extScreen;
     IVLExternalLyricsViewController *_vc;
     NSTimer *_tickTimer;
-    NSTimer *_watchTimer;
-    id _sceneAccessoryRegistration;
+    NSUInteger _syncGen;
     NSString *_modeLabel;
 }
 
@@ -829,51 +829,52 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
     method_setImplementation(m, rep);
 }
 
-// Dynamic iOS 27+ UISceneAccessory registration (no-op on iOS <= 26)
-- (void)ensureSceneAccessoryIfAvailable {
-    if (_sceneAccessoryRegistration) return;
-    Class accCls = NSClassFromString(@"UISceneAccessory");
-    SEL makeSel = NSSelectorFromString(@"externalNonInteractiveSceneAccessoryWithConfiguration:");
-    SEL regSel = NSSelectorFromString(@"registerSceneAccessory:");
-    if (!accCls || ![accCls respondsToSelector:makeSel]) return;
-
-    UIViewController *rootVC = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]] && !IVLIsExternalSceneRole(s.session.role)) {
-            rootVC = ((UIWindowScene *)s).windows.firstObject.rootViewController;
-            if (rootVC) break;
-        }
-    }
-    if (!rootVC) rootVC = UIApplication.sharedApplication.delegate.window.rootViewController;
-    if (!rootVC || ![rootVC respondsToSelector:regSel]) return;
-
-    if (@available(iOS 16.0, *)) {
-        UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:nil sessionRole:UIWindowSceneSessionRoleExternalDisplayNonInteractive];
-        cfg.delegateClass = [IVLExternalSceneDelegate class];
-        id accessory = ((id (*)(id, SEL, id))objc_msgSend)(accCls, makeSel, cfg);
-        if (accessory) {
-            _sceneAccessoryRegistration = ((id (*)(id, SEL, id))objc_msgSend)(rootVC, regSel, accessory);
-        }
-    }
-}
-
 - (void)start {
     if (_started) return;
     _started = YES;
     [self installAppDelegateSceneHookIfSceneBased];
+    _inBackground = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc addObserver:self selector:@selector(syncDisplay) name:UISceneWillConnectNotification object:nil];
-    [nc addObserver:self selector:@selector(syncDisplay) name:UISceneDidActivateNotification object:nil];
-    [nc addObserver:self selector:@selector(syncDisplay) name:UISceneDidDisconnectNotification object:nil];
-    [nc addObserver:self selector:@selector(syncDisplay) name:UIScreenDidConnectNotification object:nil];
-    [nc addObserver:self selector:@selector(syncDisplay) name:UIScreenDidDisconnectNotification object:nil];
-    [nc addObserver:self selector:@selector(syncDisplay) name:UIScreenModeDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(scheduleSyncDisplay) name:UISceneWillConnectNotification object:nil];
+    [nc addObserver:self selector:@selector(scheduleSyncDisplay) name:UISceneDidDisconnectNotification object:nil];
+    [nc addObserver:self selector:@selector(scheduleSyncDisplay) name:UIScreenDidConnectNotification object:nil];
+    [nc addObserver:self selector:@selector(scheduleSyncDisplay) name:UIScreenDidDisconnectNotification object:nil];
+    [nc addObserver:self selector:@selector(onScreenModeChanged:) name:UIScreenModeDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(onDidEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(onWillEnterForeground) name:UIApplicationWillEnterForegroundNotification object:nil];
     [nc addObserver:self selector:@selector(onSettingsChanged:) name:IVLSettingsDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onTrack) name:IVLTrackDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onTrack) name:IVLArtworkDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onLyrics) name:IVLLyricsDidChangeNotification object:nil];
-    [self syncDisplay];
+    [self scheduleSyncDisplay];
+}
+
+- (void)onDidEnterBackground {
+    _inBackground = YES;
+    // Never submit continuous CoreAnimation commits to an external HDMI window while backgrounded
+    [_tickTimer invalidate];
+    _tickTimer = nil;
+}
+
+- (void)onWillEnterForeground {
+    _inBackground = NO;
+    if (_extWindow && !_extWindow.hidden && _vc) {
+        [_vc refreshTrack];
+        [_vc refreshLyrics];
+        [self startTickTimer];
+    } else {
+        [self scheduleSyncDisplay];
+    }
+}
+
+- (void)onScreenModeChanged:(NSNotification *)n {
+    // Only resize the existing window — never tear down/recreate or mutate screen mode (prevents HDMI signal drops)
+    UIScreen *sc = [n.object isKindOfClass:[UIScreen class]] ? (UIScreen *)n.object : _extScreen;
+    if (_extWindow && sc && sc == _extScreen) {
+        _extWindow.frame = sc.bounds;
+        _vc.view.frame = _extWindow.bounds;
+    }
 }
 
 - (void)onSettingsChanged:(NSNotification *)n {
@@ -882,8 +883,8 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
     [self syncDisplay];
 }
 
-- (void)onTrack { [_vc refreshTrack]; }
-- (void)onLyrics { [_vc refreshLyrics]; }
+- (void)onTrack { if (!_inBackground) [_vc refreshTrack]; }
+- (void)onLyrics { if (!_inBackground) [_vc refreshLyrics]; }
 
 - (void)teardownWindowOnly {
     [_tickTimer invalidate];
@@ -900,16 +901,16 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
 }
 
 - (void)teardownAll {
+    _syncGen++;
     [self teardownWindowOnly];
-    [_watchTimer invalidate];
-    _watchTimer = nil;
-    _sceneAccessoryRegistration = nil;
 }
 
 - (void)startTickTimer {
     [_tickTimer invalidate];
-    _tickTimer = [NSTimer timerWithTimeInterval:1.0 / 30.0 target:_vc selector:@selector(tick) userInfo:nil repeats:YES];
-    _tickTimer.tolerance = 0.008;
+    _tickTimer = nil;
+    if (_inBackground || !_vc) return;
+    _tickTimer = [NSTimer timerWithTimeInterval:1.0 / 20.0 target:_vc selector:@selector(tick) userInfo:nil repeats:YES];
+    _tickTimer.tolerance = 0.015;
     [[NSRunLoop mainRunLoop] addTimer:_tickTimer forMode:NSRunLoopCommonModes];
 }
 
@@ -917,20 +918,17 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
     if (!ws) return;
     BOOL enabled = [IVLSettings boolForKey:IVLKeyEnabled] && [IVLSettings boolForKey:IVLKeyExternalDisplay];
     if (!enabled) return;
-    if (_extWindow && _extScene == ws) return;
+    if (_extWindow && _extScene == ws && !_extWindow.hidden) return;
 
     [self teardownWindowOnly];
     UIScreen *sc = ws.screen;
-    if (sc && sc.overscanCompensation != UIScreenOverscanCompensationNone) {
-        sc.overscanCompensation = UIScreenOverscanCompensationNone;
-    }
     _extScene = ws;
     _extScreen = sc;
     _modeLabel = @"Scene";
     _vc = [IVLExternalLyricsViewController new];
     _extWindow = [[UIWindow alloc] initWithWindowScene:ws];
     if (sc) _extWindow.frame = sc.bounds;
-    _extWindow.windowLevel = UIWindowLevelNormal + 5;
+    _extWindow.windowLevel = UIWindowLevelNormal;
     _extWindow.rootViewController = _vc;
     _extWindow.hidden = NO;
     _vc.view.frame = _extWindow.bounds;
@@ -943,20 +941,24 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
     }
 }
 
+- (void)scheduleSyncDisplay {
+    // Debounce 0.35s so HDMI hotplug + UIWindowScene connection settle cleanly before creating a window
+    NSUInteger gen = ++_syncGen;
+    __weak typeof(self) ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(ws) ss = ws;
+        if (!ss || gen != ss->_syncGen) return;
+        [ss syncDisplay];
+    });
+}
+
 - (void)syncDisplay {
     BOOL enabled = [IVLSettings boolForKey:IVLKeyEnabled] && [IVLSettings boolForKey:IVLKeyExternalDisplay];
     if (!enabled) {
         [self teardownAll];
         return;
     }
-
     [self installAppDelegateSceneHookIfSceneBased];
-    [self ensureSceneAccessoryIfAvailable];
-
-    if (!_watchTimer) {
-        _watchTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(pollScreens) userInfo:nil repeats:YES];
-    }
-
     [self pollScreens];
 }
 
@@ -979,7 +981,7 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
         return;
     }
 
-    // 2. Legacy non-scene UIScreen path (YTMAppDelegate without UIApplicationSceneManifest)
+    // 2. Legacy non-scene UIScreen path (only if no UIWindowScene exists for the external display)
     UIScreen *foundScreen = nil;
     for (UIScreen *sc in UIScreen.screens) {
         if (sc != UIScreen.mainScreen) {
@@ -991,25 +993,18 @@ static BOOL IVLIsExternalSceneRole(NSString *role) {
         if (_extWindow && _extScreen == foundScreen && !_extWindow.hidden) return;
         [self teardownWindowOnly];
 
-        if (foundScreen.overscanCompensation != UIScreenOverscanCompensationNone) {
-            foundScreen.overscanCompensation = UIScreenOverscanCompensationNone;
-        }
-        if (foundScreen.currentMode.size.width == 0 && foundScreen.preferredMode) {
-            foundScreen.currentMode = foundScreen.preferredMode;
-        }
-
+        // Do NOT mutate overscanCompensation or currentMode here — doing so forces HDMI mode renegotiation / signal drops.
         _extScreen = foundScreen;
         _modeLabel = @"HDMI/AirPlay";
         _vc = [IVLExternalLyricsViewController new];
 
         UIWindow *w = [[UIWindow alloc] initWithFrame:foundScreen.bounds];
-        // Detach from the phone's default main UIWindowScene first so .screen binds to the external display!
         if (w.windowScene && w.windowScene.screen != foundScreen) {
             w.windowScene = nil;
         }
         w.screen = foundScreen;
         w.frame = foundScreen.bounds;
-        w.windowLevel = UIWindowLevelNormal + 10;
+        w.windowLevel = UIWindowLevelNormal;
         w.rootViewController = _vc;
         _extWindow = w;
         w.hidden = NO;
